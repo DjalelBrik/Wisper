@@ -37,7 +37,13 @@ def load_wav(path: Path) -> tuple[np.ndarray, float]:
 def transcribe_wav(model: WhisperModel, wav_path: Path) -> dict:
     """Transcribe a WAV file using the loaded WhisperModel."""
     audio, duration = load_wav(wav_path)
-    segments, _info = model.transcribe(audio, beam_size=5, vad_filter=True)
+    segments, _info = model.transcribe(
+        audio,
+        beam_size=1,
+        vad_filter=False,
+        condition_on_previous_text=False,
+        without_timestamps=True,
+    )
     text = " ".join(seg.text.strip() for seg in segments).strip()
     return {"ok": True, "text": text, "duration": round(duration, 2)}
 
@@ -62,8 +68,19 @@ def run_worker(model: WhisperModel) -> None:
 
 
 def main() -> None:
-    model = WhisperModel("base", device="cpu", compute_type="int8")
+    cpu_threads = min(8, os.cpu_count() or 4)
+    model = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=cpu_threads)
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        # Warm up ctranslate2 kernels so the first recording is instant
+        list(
+            model.transcribe(
+                np.zeros(8000, dtype=np.float32),
+                beam_size=1,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                without_timestamps=True,
+            )[0]
+        )
         run_worker(model)
         return
 

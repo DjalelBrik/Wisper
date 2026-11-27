@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, session } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs/promises");
 const os = require("os");
@@ -8,6 +8,7 @@ const crypto = require("crypto");
 let mainWindow = null;
 let workerProcess = null;
 let workerReadyPromise = null;
+let pttProcess = null;
 const pendingRequests = new Map();
 
 function getHistoryFilePath() {
@@ -120,6 +121,68 @@ async function runTranscription(wavPath) {
   });
 }
 
+function startPttHelper() {
+  if (pttProcess && !pttProcess.killed) {
+    return;
+  }
+
+  const scriptPath = path.join(__dirname, "..", "backend", "ptt_helper.py");
+  pttProcess = spawn("python", [scriptPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stdoutBuffer = "";
+  pttProcess.stdout.on("data", (chunk) => {
+    stdoutBuffer += chunk.toString("utf-8");
+    const lines = stdoutBuffer.split(/\r?\n/);
+    stdoutBuffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (msg.event === "down" && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("ptt:start");
+      } else if (msg.event === "up" && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("ptt:stop");
+      } else if (msg.ready === false) {
+        console.error("PTT helper failed to initialize:", msg.error);
+      }
+    }
+  });
+
+  pttProcess.stderr.on("data", (chunk) => {
+    console.error("PTT helper stderr:", chunk.toString("utf-8"));
+  });
+
+  pttProcess.on("exit", () => {
+    pttProcess = null;
+  });
+}
+
+async function pasteTextToSelectedField(text) {
+  if (!text || !pttProcess || pttProcess.killed) {
+    return { ok: false };
+  }
+
+  const previousText = clipboard.readText();
+  clipboard.writeText(text);
+  pttProcess.stdin.write(`${JSON.stringify({ action: "paste" })}\n`);
+
+  setTimeout(() => {
+    if (previousText) {
+      clipboard.writeText(previousText);
+    }
+  }, 180);
+
+  return { ok: true };
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1120,
@@ -133,6 +196,7 @@ function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
   Menu.setApplicationMenu(null);
@@ -152,6 +216,11 @@ app.whenReady().then(() => {
 
   ensureWorker().catch((err) => {
     console.error("Failed to pre-warm Whisper worker:", err);
+  });
+  startPttHelper();
+
+  ipcMain.handle("ptt:paste-text", async (_event, text) => {
+    return pasteTextToSelectedField(text);
   });
 
   ipcMain.handle("whisper:transcribe-buffer", async (_event, arrayBuffer) => {
@@ -240,6 +309,9 @@ app.whenReady().then(() => {
 app.on("window-all-closed", () => {
   if (workerProcess && !workerProcess.killed) {
     workerProcess.kill();
+  }
+  if (pttProcess && !pttProcess.killed) {
+    pttProcess.kill();
   }
   if (process.platform !== "darwin") {
     app.quit();

@@ -115,8 +115,22 @@ export default function App() {
   const rafRef = useRef(null);
   const chunksRef = useRef([]);
   const timerRef = useRef(null);
+  const statusRef = useRef("idle");
+  const startingRef = useRef(false);
+  const pttTriggeredRef = useRef(false);
+  const pttPendingStopRef = useRef(false);
+  const elapsedRef = useRef(0);
+  const isCapturingRef = useRef(false);
 
   const api = window.wisperAPI;
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    elapsedRef.current = elapsed;
+  }, [elapsed]);
 
   useEffect(() => {
     async function loadInitialHistory() {
@@ -139,13 +153,34 @@ export default function App() {
       }
     }
     loadInitialHistory();
+    ensureAudioPipeline().catch(() => {});
+
+    const unsubStart = api?.onPttStart?.(() => {
+      if (statusRef.current !== "idle" || startingRef.current) return;
+      pttTriggeredRef.current = true;
+      pttPendingStopRef.current = false;
+      handleStartWhisper();
+    });
+
+    const unsubStop = api?.onPttStop?.(() => {
+      if (startingRef.current) {
+        pttPendingStopRef.current = true;
+        return;
+      }
+      if (statusRef.current === "recording") {
+        handleStopWhisper();
+      }
+    });
 
     return () => {
+      unsubStart?.();
+      unsubStop?.();
       stopAudioCapture();
     };
   }, [api]);
 
-  function stopAudioCapture() {
+  function stopRecordingOnly() {
+    isCapturingRef.current = false;
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -154,6 +189,11 @@ export default function App() {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    setLevels(Array(WAVE_BAR_COUNT).fill(0.18));
+  }
+
+  function stopAudioCapture() {
+    stopRecordingOnly();
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current = null;
@@ -170,41 +210,55 @@ export default function App() {
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
-    setLevels(Array(WAVE_BAR_COUNT).fill(0.18));
+  }
+
+  async function ensureAudioPipeline() {
+    if (audioCtxRef.current && streamRef.current && analyserRef.current && processorRef.current) {
+      if (audioCtxRef.current.state === "suspended") {
+        await audioCtxRef.current.resume();
+      }
+      return;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    const audioCtx = new AudioContextClass();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 64;
+    const processor = audioCtx.createScriptProcessor(1024, 1, 1);
+
+    processor.onaudioprocess = (event) => {
+      if (!isCapturingRef.current) return;
+      const input = event.inputBuffer.getChannelData(0);
+      chunksRef.current.push(new Float32Array(input));
+    };
+
+    source.connect(analyser);
+    analyser.connect(processor);
+    processor.connect(audioCtx.destination);
+
+    streamRef.current = stream;
+    audioCtxRef.current = audioCtx;
+    analyserRef.current = analyser;
+    processorRef.current = processor;
   }
 
   async function handleStartWhisper() {
+    startingRef.current = true;
     setError("");
     setIsSaved(false);
     chunksRef.current = [];
     setElapsed(0);
+    elapsedRef.current = 0;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      const audioCtx = new AudioContextClass();
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
-      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      await ensureAudioPipeline();
 
-      processor.onaudioprocess = (event) => {
-        const input = event.inputBuffer.getChannelData(0);
-        chunksRef.current.push(new Float32Array(input));
-      };
-
-      source.connect(analyser);
-      analyser.connect(processor);
-      processor.connect(audioCtx.destination);
-
-      streamRef.current = stream;
-      audioCtxRef.current = audioCtx;
-      analyserRef.current = analyser;
-      processorRef.current = processor;
-
+      const analyser = analyserRef.current;
       const freqData = new Uint8Array(analyser.frequencyBinCount);
       const updateLevels = () => {
-        if (!analyserRef.current) return;
+        if (!analyserRef.current || !isCapturingRef.current) return;
         analyserRef.current.getByteFrequencyData(freqData);
         const next = [];
         const step = Math.max(1, Math.floor(freqData.length / WAVE_BAR_COUNT));
@@ -215,32 +269,51 @@ export default function App() {
         setLevels(next);
         rafRef.current = requestAnimationFrame(updateLevels);
       };
+
+      isCapturingRef.current = true;
       rafRef.current = requestAnimationFrame(updateLevels);
 
+      statusRef.current = "recording";
       setStatus("recording");
+      startingRef.current = false;
       timerRef.current = setInterval(() => {
         setElapsed((prev) => prev + 1);
       }, 1000);
+
+      if (pttPendingStopRef.current) {
+        pttPendingStopRef.current = false;
+        handleStopWhisper();
+      }
     } catch (err) {
+      startingRef.current = false;
+      pttTriggeredRef.current = false;
+      pttPendingStopRef.current = false;
       stopAudioCapture();
+      statusRef.current = "idle";
       setStatus("idle");
       setError(err.message || "Microphone access failed. Check your audio permissions.");
     }
   }
 
   async function handleStopWhisper() {
-    if (status !== "recording") return;
+    if (statusRef.current !== "recording") return;
+
+    const shouldPaste = pttTriggeredRef.current;
+    pttTriggeredRef.current = false;
+    pttPendingStopRef.current = false;
 
     const sampleRate = audioCtxRef.current?.sampleRate || 44100;
+    stopRecordingOnly();
     const recordedChunks = chunksRef.current;
-    stopAudioCapture();
 
     if (recordedChunks.length === 0) {
+      statusRef.current = "idle";
       setStatus("idle");
       setError("No audio was captured. Try speaking a little closer to your mic.");
       return;
     }
 
+    statusRef.current = "processing";
     setStatus("processing");
     try {
       if (!api) {
@@ -248,14 +321,20 @@ export default function App() {
       }
       const wavBuffer = encodeWav(recordedChunks, sampleRate, 16000);
       const result = await api.transcribeBuffer(wavBuffer);
-      const text = result.text || "(No speech detected)";
+      const rawText = (result.text || "").trim();
+      const text = rawText || "(No speech detected)";
       setCurrentText(text);
-      setCurrentSource("Microphone");
-      setCurrentDuration(result.duration ?? elapsed);
+      setCurrentSource(shouldPaste ? "CapsLock" : "Microphone");
+      setCurrentDuration(result.duration ?? elapsedRef.current);
       setIsSaved(false);
+
+      if (shouldPaste && rawText) {
+        await api.pasteText(rawText);
+      }
     } catch (err) {
       setError(err.message || "Transcription failed.");
     } finally {
+      statusRef.current = "idle";
       setStatus("idle");
     }
   }
@@ -395,10 +474,10 @@ export default function App() {
               </h2>
               <p>
                 {status === "recording"
-                  ? "Tap the button again when you're done."
+                  ? "Tap the button or release CapsLock when you're done."
                   : status === "processing"
                     ? "Running Whisper locally on your device."
-                    : "Record a thought with your microphone."}
+                    : "Tap to record, or hold CapsLock to dictate into any selected field."}
               </p>
             </div>
 
